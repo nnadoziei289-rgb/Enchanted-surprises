@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import express, {type Request, type Response} from 'express';
+import express, {type NextFunction, type Request, type Response} from 'express';
 
 interface BookingEnquiryRecord {
   reference: string;
@@ -20,6 +20,7 @@ interface BookingEnquiryRecord {
   locationArea: string;
   guestScope: string;
   notes: string;
+  privacyAcknowledged: boolean;
 }
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -27,14 +28,70 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const ENQUIRIES_FILE = path.join(DATA_DIR, 'enquiries.json');
 const WHATSAPP_DIGITS = '2348061545222';
+const RETENTION_DAYS = 90;
+const REFERENCE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 const memoryStore: BookingEnquiryRecord[] = [];
+let writeQueue: Promise<void> = Promise.resolve();
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, RateBucket>();
+
+  return (req: Request, res: Response, next: NextFunction) => {
+    const now = Date.now();
+    const forwarded = req.headers['x-forwarded-for'];
+    const clientIp =
+      (typeof forwarded === 'string' ? forwarded.split(',')[0]?.trim() : '') ||
+      req.ip ||
+      req.socket.remoteAddress ||
+      'unknown';
+
+    if (buckets.size > 5000) {
+      for (const [key, bucket] of buckets.entries()) {
+        if (bucket.resetAt <= now) {
+          buckets.delete(key);
+        }
+      }
+    }
+
+    const existing = buckets.get(clientIp);
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(clientIp, {count: 1, resetAt: now + windowMs});
+      next();
+      return;
+    }
+
+    if (existing.count >= maxRequests) {
+      const retrySeconds = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retrySeconds));
+      res.status(429).json({
+        error: 'Too many requests from this network. Please wait a few minutes or message +234 806 154 5222 on WhatsApp.',
+      });
+      return;
+    }
+
+    existing.count += 1;
+    next();
+  };
+}
+
+const enquirySubmitLimiter = createRateLimiter(15, 15 * 60 * 1000);
+const enquiryLookupLimiter = createRateLimiter(20, 15 * 60 * 1000);
 
 function cleanText(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') {
     return '';
   }
-  return value.trim().replace(/\s+/g, ' ').slice(0, maxLength);
+  return value
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .slice(0, maxLength);
 }
 
 function normalizePhoneDigits(phone: string): string {
@@ -51,45 +108,81 @@ function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
+function isValidEventDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
+  }
+  const parsed = new Date(`${dateStr}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== dateStr) {
+    return false;
+  }
+  const now = new Date();
+  const minAllowed = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1));
+  const maxAllowed = new Date(Date.UTC(now.getUTCFullYear() + 2, now.getUTCMonth(), now.getUTCDate()));
+  return parsed >= minAllowed && parsed <= maxAllowed;
+}
+
+function pruneExpired(records: BookingEnquiryRecord[]): BookingEnquiryRecord[] {
+  const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  return records.filter((item) => {
+    const ts = Date.parse(item.createdAt);
+    return !Number.isNaN(ts) && ts >= cutoff;
+  });
+}
+
 async function readEnquiries(): Promise<BookingEnquiryRecord[]> {
   try {
     const raw = await fs.readFile(ENQUIRIES_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : memoryStore;
+    if (Array.isArray(parsed)) {
+      return pruneExpired(parsed);
+    }
+    return pruneExpired(memoryStore);
   } catch {
-    return memoryStore;
+    return pruneExpired(memoryStore);
   }
 }
 
 async function saveEnquiry(record: BookingEnquiryRecord): Promise<void> {
   memoryStore.unshift(record);
-  try {
-    await fs.mkdir(DATA_DIR, {recursive: true});
-    const existing = await readEnquiries();
-    const withoutDup = existing.filter((item) => item.reference !== record.reference);
-    const updated = [record, ...withoutDup].slice(0, 500);
-    await fs.writeFile(ENQUIRIES_FILE, JSON.stringify(updated, null, 2), 'utf8');
-  } catch {
-    // Fallback gracefully to in-memory storage if filesystem is read-only
+  if (memoryStore.length > 500) {
+    memoryStore.length = 500;
   }
+
+  writeQueue = writeQueue.then(async () => {
+    try {
+      await fs.mkdir(DATA_DIR, {recursive: true});
+      const existing = await readEnquiries();
+      const withoutDup = existing.filter((item) => item.reference !== record.reference);
+      const updated = pruneExpired([record, ...withoutDup]).slice(0, 500);
+      await fs.writeFile(ENQUIRIES_FILE, JSON.stringify(updated, null, 2), 'utf8');
+    } catch {
+      // Fallback gracefully to in-memory storage if filesystem is read-only
+    }
+  });
+
+  await writeQueue;
 }
 
 function generateReference(): string {
   const now = new Date();
   const yy = String(now.getFullYear()).slice(-2);
   const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const code = crypto.randomInt(1000, 9999);
-  return `ES-${yy}${mm}-${code}`;
+  let suffix = '';
+  for (let i = 0; i < 6; i += 1) {
+    suffix += REFERENCE_ALPHABET[crypto.randomInt(0, REFERENCE_ALPHABET.length)];
+  }
+  return `ES-${yy}${mm}-${suffix}`;
 }
 
-function buildWhatsAppConfirmationUrl(record: BookingEnquiryRecord): string {
+function buildWhatsAppConfirmationUrl(record: BookingEnquiryRecord, includePersonalContact: boolean): string {
   const addonSummary =
     record.addons.length > 0 ? record.addons.join(', ') : 'No add-ons selected yet';
   const lines = [
-    `Hello EnchantedSurprises! I just submitted a booking enquiry.`,
+    `Hello EnchantedSurprises! I am following up on my booking enquiry.`,
     `Reference: ${record.reference}`,
-    `Name: ${record.clientName}`,
-    `Phone: ${record.phone}`,
+    includePersonalContact ? `Name: ${record.clientName}` : '',
+    includePersonalContact ? `Phone: ${record.phone}` : '',
     `Sender From: ${record.senderLocation}`,
     `Occasion: ${record.occasion}`,
     `Package: ${record.packageName}`,
@@ -97,21 +190,41 @@ function buildWhatsAppConfirmationUrl(record: BookingEnquiryRecord): string {
     `Preferred Date: ${record.eventDate}`,
     `Osogbo Area / Venue: ${record.locationArea}`,
     `Guest / Delivery Scope: ${record.guestScope || 'To be discussed'}`,
-    record.notes ? `Notes: ${record.notes}` : '',
+    includePersonalContact && record.notes ? `Notes: ${record.notes}` : '',
   ].filter(Boolean);
   return `https://wa.me/${WHATSAPP_DIGITS}?text=${encodeURIComponent(lines.join('\n'))}`;
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({limit: '64kb'}));
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    if (IS_PRODUCTION && req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  app.use(express.json({limit: '32kb'}));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ok: true, service: 'EnchantedSurprises Booking API'});
   });
 
-  app.post('/api/enquiries', async (req: Request, res: Response) => {
-    const body = req.body ?? {};
+  app.post('/api/enquiries', enquirySubmitLimiter, async (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
     const clientName = cleanText(body.clientName, 80);
     const phone = cleanText(body.phone, 30);
     const email = cleanText(body.email, 120);
@@ -123,6 +236,7 @@ async function startServer() {
     const locationArea = cleanText(body.locationArea, 140);
     const guestScope = cleanText(body.guestScope, 60);
     const notes = cleanText(body.notes, 600);
+    const privacyAcknowledged = body.privacyAcknowledged === true;
 
     const rawAddons: unknown[] = Array.isArray(body.addons) ? body.addons : [];
     const addons = rawAddons
@@ -143,11 +257,15 @@ async function startServer() {
     if (!occasion) {
       errors.occasion = 'Please choose an occasion type.';
     }
-    if (!eventDate) {
-      errors.eventDate = 'Please select your preferred celebration or delivery date.';
+    if (!isValidEventDate(eventDate)) {
+      errors.eventDate = 'Please select a valid upcoming date.';
     }
     if (locationArea.length < 2) {
       errors.locationArea = 'Please enter the Osogbo area or venue.';
+    }
+    if (!privacyAcknowledged) {
+      errors.privacyAcknowledged =
+        'Please acknowledge the Privacy Notice and Booking Terms before submitting.';
     }
 
     if (Object.keys(errors).length > 0) {
@@ -173,6 +291,7 @@ async function startServer() {
       locationArea,
       guestScope,
       notes,
+      privacyAcknowledged,
     };
 
     await saveEnquiry(record);
@@ -185,17 +304,17 @@ async function startServer() {
       eventDate: record.eventDate,
       locationArea: record.locationArea,
       addons: record.addons,
-      whatsappUrl: buildWhatsAppConfirmationUrl(record),
+      whatsappUrl: buildWhatsAppConfirmationUrl(record, true),
     });
   });
 
-  app.get('/api/enquiries/:reference', async (req: Request, res: Response) => {
+  app.get('/api/enquiries/:reference', enquiryLookupLimiter, async (req: Request, res: Response) => {
     const reference = cleanText(req.params.reference, 24).toUpperCase();
     const phoneLast4 = normalizePhoneDigits(cleanText(req.query.phoneLast4, 10)).slice(-4);
 
-    if (!reference || phoneLast4.length !== 4) {
+    if (!/^ES-\d{4}-[A-Z0-9]{4,8}$/.test(reference) || phoneLast4.length !== 4) {
       res.status(400).json({
-        error: 'Enter both your booking reference and the last 4 digits of your phone number.',
+        error: 'Enter a valid booking reference and the last 4 digits of your phone number.',
       });
       return;
     }
@@ -221,14 +340,51 @@ async function startServer() {
       eventDate: match.eventDate,
       locationArea: match.locationArea,
       addons: match.addons,
-      whatsappUrl: buildWhatsAppConfirmationUrl(match),
+      whatsappUrl: buildWhatsAppConfirmationUrl(match, false),
     });
+  });
+
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.type('text/plain').send('User-agent: *\nAllow: /\n');
+  });
+
+  app.get('/favicon.ico', (_req: Request, res: Response) => {
+    res.status(204).end();
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({error: 'API endpoint not found.'});
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({error: 'Invalid JSON request body.'});
+      return;
+    }
+    if (req.path.startsWith('/api')) {
+      res.status(500).json({error: 'Unexpected server error. Please try again or contact WhatsApp.'});
+      return;
+    }
+    next(err);
   });
 
   if (IS_PRODUCTION) {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(jpg|jpeg|png|webp|svg)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+          } else {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
@@ -240,9 +396,19 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`EnchantedSurprises server running on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = async () => {
+    await writeQueue.catch(() => {});
+    server.close(() => {
+      process.exit(0);
+    });
+  };
+
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer();

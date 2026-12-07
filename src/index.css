@@ -12,11 +12,22 @@
     font-family: var(--font-sans);
     color: #141824;
     background-color: #ffffff;
+    -webkit-font-smoothing: antialiased;
   }
 
   h1, h2, h3, h4 {
     font-family: var(--font-display);
     text-wrap: balance;
+  }
+
+  section[id],
+  div[id="faq"] {
+    scroll-margin-top: 5rem;
+  }
+
+  ::selection {
+    background-color: rgba(91, 33, 182, 0.14);
+    color: #141824;
   }
 
   :focus-visible {
@@ -35,3 +46,12 @@
     }
   }
 }
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
